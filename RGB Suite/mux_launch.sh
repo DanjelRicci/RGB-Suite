@@ -19,7 +19,22 @@ cd "$LOVEDIR" || exit
 [ -x "$LOVEDIR/bin/install-init.sh" ] && "$LOVEDIR/bin/install-init.sh" install
 
 SET_VAR "system" "foreground_process" "love"
-export LD_LIBRARY_PATH="$LOVEDIR/libs:$LD_LIBRARY_PATH"
+
+# Pick the LOVE that runs the app: ours, or the system's if ours can't load. Ours borrows
+# most of its libraries from MustardOS, and an update can rename one (libtheoradec.so.1
+# did, December 2026), which stops it from starting. --version loads every library but
+# opens no window; LD_BIND_NOW also catches a library that lost a function we need.
+# The system's LOVE must NOT get our libs/ folder: it would load our liblove from there.
+LOVE_BIN="./love"
+LOVE_LIBS="$LOVEDIR/libs:$LD_LIBRARY_PATH"
+if ! LD_BIND_NOW=1 LD_LIBRARY_PATH="$LOVE_LIBS" ./love --version >/dev/null 2>&1; then
+	SYS_LOVE="$(command -v love)"
+	if [ -n "$SYS_LOVE" ] && "$SYS_LOVE" --version >/dev/null 2>&1; then
+		LOVE_BIN="$SYS_LOVE"
+		LOVE_LIBS="$LD_LIBRARY_PATH"
+	fi
+fi
+export LD_LIBRARY_PATH="$LOVE_LIBS"
 
 PM_DIR="$(GET_VAR "device" "storage/rom/mount")/MUOS/PortMaster"
 "$PM_DIR"/gptokeyb2 "love" &
@@ -27,7 +42,7 @@ PM_DIR="$(GET_VAR "device" "storage/rom/mount")/MUOS/PortMaster"
 CONFDIR="$LOVEDIR/conf/"
 export XDG_DATA_HOME="$CONFDIR"
 
-./love rgbsuite
+"$LOVE_BIN" rgbsuite
 kill -9 "$(pidof gptokeyb2)"
 
 unset SDL_ASSERT SDL_HQ_SCALER SDL_ROTATION SDL_BLITTER_DISABLED

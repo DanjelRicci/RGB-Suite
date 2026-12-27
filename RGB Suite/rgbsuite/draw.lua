@@ -504,13 +504,6 @@ function draw.hintCard()
 
     setC({ 0x12 / 255, 0x14 / 255, 0x1c / 255, 0.98 })      -- panel
     love.graphics.rectangle("fill", cardX, cardY, cardW, cardH, 2.2 * cq)
-    love.graphics.stencil(function()                        -- accent top strip (clipped to rounded corners)
-        love.graphics.rectangle("fill", cardX, cardY, cardW, cardH, 2.2 * cq)
-    end, "replace", 1)
-    love.graphics.setStencilTest("greater", 0)
-    color.set(HINT_ACCENT)
-    love.graphics.rectangle("fill", cardX, cardY, cardW, 0.8 * cq)
-    love.graphics.setStencilTest()
     setC(C_PILL_EDGE)                                       -- border
     love.graphics.setLineWidth(math.max(1, 0.3 * cq))
     love.graphics.rectangle("line", cardX, cardY, cardW, cardH, 2.2 * cq)
