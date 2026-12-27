@@ -131,12 +131,16 @@ end
 
 -- --- Theme-color resolution ------------------------------------------------
 -- Theme mode lights the sticks to match the active muOS theme. In priority:
---   1. the theme's OWN RGB color (rgb/colour_l) -- exactly what muOS's `murgb`
---      reads for its "theme" RGB mode, so we match the system (only the stock
---      theme ships this today);
---   2. else the theme's selection accent, parsed from its scheme .ini;
+--   1. the theme's OWN RGB color -- exactly what muOS's `murgb` reads for its "theme"
+--      RGB mode, so we match the system: alternate/rgb/<variant>/colour_l when the
+--      theme has variants (active.txt names the one in use), else rgb/colour_l;
+--   2. else the theme's selection accent, from its scheme .ini files or, for themes
+--      made for MustardOS 2612 and later, its theme.json;
 --   3. else amber.
 local THEME_ROOT      = "/run/muos/storage/theme"
+-- 2612 keeps the stock theme with the system instead of on the SD card, and falls back
+-- to it when the active theme is missing. Older versions have it in THEME_ROOT.
+local THEME_STOCK     = "/opt/muos/share/theme/MustardOS"
 local THEME_NAME_FILE = "/opt/muos/config/theme/active"   -- GET_VAR config theme/active
 local THEME_DEFAULT   = { 255, 170, 50 }
 
@@ -176,13 +180,83 @@ local function loadScheme(map, path)
     f:close()
 end
 
+-- theme.json paths -> the .ini names schemeAccent() looks for.
+local JSON_KEYS = {
+    ["scheme.list.focus.background"]       = "LIST_FOCUS_BACKGROUND",
+    ["scheme.list.focus.background_alpha"] = "LIST_FOCUS_BACKGROUND_ALPHA",
+    ["scheme.list.focus.text"]             = "LIST_FOCUS_TEXT",
+    ["scheme.list.focus.indicator"]        = "LIST_FOCUS_INDICATOR",
+    ["scheme.list.focus.indicator_alpha"]  = "LIST_FOCUS_INDICATOR_ALPHA",
+    ["scheme.list.default.text"]           = "LIST_DEFAULT_TEXT",
+    ["scheme.header.text"]                 = "HEADER_TEXT",
+    ["scheme.date.text"]                   = "DATETIME_TEXT",
+    ["scheme.battery.active"]              = "BATTERY_ACTIVE",
+}
+
+-- Read a theme.json into the same map. Not a full JSON parser: it walks the text
+-- keeping track of which object it is in, which is all a color lookup needs. Returns
+-- false if there is no such file.
+local function loadThemeJson(map, path)
+    local f = io.open(path, "r")
+    if not f then return false end
+    local text = f:read("*a") or ""
+    f:close()
+    local stack, key, i = {}, nil, 1
+    local function value(v)
+        if key then
+            local parts = {}
+            for _, name in ipairs(stack) do if name ~= "" then parts[#parts + 1] = name end end
+            parts[#parts + 1] = key
+            local ini = JSON_KEYS[table.concat(parts, ".")]
+            if ini then map[ini] = v end
+            key = nil
+        end
+    end
+    while true do
+        i = text:find("[^%s,:]", i)
+        if not i then break end
+        local c = text:sub(i, i)
+        if c == "{" or c == "[" then
+            stack[#stack + 1] = key or ""
+            key = nil
+            i = i + 1
+        elseif c == "}" or c == "]" then
+            stack[#stack] = nil
+            key = nil
+            i = i + 1
+        elseif c == '"' then
+            local e = i + 1                          -- closing quote, past any \" inside
+            while e <= #text and text:sub(e, e) ~= '"' do
+                e = e + (text:sub(e, e) == "\\" and 2 or 1)
+            end
+            local str = text:sub(i + 1, e - 1)
+            i = e + 1
+            if text:match("^%s*:", i) then key = str else value(str) end
+        else
+            local word = text:match("^[^%s,%]}]+", i)   -- number / true / false / null
+            value(word)
+            i = i + #word
+        end
+    end
+    return true
+end
+
 -- The theme's selection accent = how muOS paints the focused row: a visible, vivid
 -- focus fill, else the focus text, else the focus indicator; a few broad keys cover
--- near-monochrome themes. nil if nothing vivid is found.
-local function schemeAccent(dir, res)
+-- near-monochrome themes. nil if nothing vivid is found. Files load in muOS's own
+-- order, later ones winning: scheme .ini, theme.json (the resolution's own if there is
+-- one), then the variant's overrides.
+local function schemeAccent(dir, res, variant)
     local map = {}
     loadScheme(map, dir .. "/scheme/global.ini")
     if res then loadScheme(map, dir .. "/" .. res .. "/scheme/default.ini") end
+    if not (res and loadThemeJson(map, dir .. "/" .. res .. "/theme.json")) then
+        loadThemeJson(map, dir .. "/theme.json")
+    end
+    if variant then
+        loadScheme(map, dir .. "/alternate/" .. variant .. ".ini")
+        loadThemeJson(map, dir .. "/alternate/" .. variant .. ".json")
+    end
     local function col(k) return hexToRGB(map[k]) end
     -- Alpha may be decimal, malformed, or absent (treat absent/garbage as opaque).
     local function shown(k) return (tonumber(map[k .. "_ALPHA"] or "255") or 255) > 0 end
@@ -204,9 +278,15 @@ local function resolveThemeColor()
     local active = readFirstLine(THEME_NAME_FILE, nil)
     if not (active and active ~= "") then return { THEME_DEFAULT[1], THEME_DEFAULT[2], THEME_DEFAULT[3] } end
     local dir = THEME_ROOT .. "/" .. active
+    if readable(THEME_STOCK .. "/version.txt")
+        and (active:lower() == "mustardos" or not readable(dir .. "/version.txt")) then
+        dir = THEME_STOCK
+    end
 
     -- 1. the theme's own RGB color (authoritative -- matches muOS's murgb).
-    local own = hexToRGB(readFirstLine(dir .. "/rgb/colour_l", nil))
+    local variant = readFirstLine(dir .. "/active.txt", nil)
+    local own = hexToRGB(readFirstLine(dir .. (variant and "/alternate/rgb/" .. variant or "/rgb")
+        .. "/colour_l", nil))
     if own then return own end
 
     -- 2. the theme's selection accent from its scheme (resolution from the live
@@ -216,7 +296,7 @@ local function resolveThemeColor()
         local w, h = love.graphics.getDimensions()
         if w and h and w > 0 and h > 0 then res = math.floor(w) .. "x" .. math.floor(h) end
     end
-    local accent = schemeAccent(dir, res)
+    local accent = schemeAccent(dir, res, variant)
     if accent then return accent end
 
     -- 3. default.
