@@ -5,6 +5,9 @@ local color = require("color")
 
 local tables = {}
 
+-- The app's version, shown on the info card (X). The only place it is written.
+tables.VERSION = "1.0.1"
+
 -- Display names; internal ids are mapped in config.lua.
 tables.modes = {
     "Off", "Static", "Breathing", "Combo",

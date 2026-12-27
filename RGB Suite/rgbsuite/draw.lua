@@ -449,6 +449,7 @@ local HINT_HEAD = "BEFORE YOU START"
 local HINT_BODY = "Enable User init scripts in Advanced Settings so RGB Suite can load your lighting setup on boot."
 local HINT_BODY2 = "Then set Mode to External in MustardOS's RGB Lights settings, so it leaves the lights to RGB Suite."
 local HINT_FOOT = "Press any button to continue"
+local HINT_VERSION = "RGB Suite v" .. tables.VERSION
 local HINT_CREDIT = "Made by SkyArcher, inspired by many"
 local HINT_ACCENT = { 255, 209, 102 }   -- warm amber (the wordmark's amber stop)
 
@@ -493,11 +494,11 @@ function draw.hintCard()
     local bodyH  = #bodyLines * lh
     local body2H = #body2Lines * lh
     -- Head, both paragraphs and the prompt are one message, so they sit close together
-    -- (gapB separates the paragraphs); the credit line is a separate footer and needs
-    -- the widest gap of all to read as one.
-    local gap1, gapB, gap2, gap3 = 3.2 * cq, 2.2 * cq, 2.4 * cq, 4.2 * cq
+    -- (gapB separates the paragraphs); the version and credit lines are a separate
+    -- footer, which needs the widest gap of all to read as one (gapV keeps the two together).
+    local gap1, gapB, gap2, gap3, gapV = 3.2 * cq, 2.2 * cq, 2.4 * cq, 4.2 * cq, 0.6 * cq
     local cardH = pad + headFont:getHeight() + gap1 + bodyH + gapB + body2H + gap2
-        + footFont:getHeight() + gap3 + footFont:getHeight() + pad
+        + footFont:getHeight() + gap3 + footFont:getHeight() + gapV + footFont:getHeight() + pad
     local cardX = (W - cardW) / 2
     local cardY = (H - cardH) / 2
 
@@ -529,6 +530,8 @@ function draw.hintCard()
     love.graphics.printf(HINT_FOOT, cardX + pad, y, innerW, "center")
     y = y + footFont:getHeight() + gap3
     setC(C_HINT)                                            -- dimmer than the prompt
+    love.graphics.printf(HINT_VERSION, cardX + pad, y, innerW, "center")
+    y = y + footFont:getHeight() + gapV
     love.graphics.printf(HINT_CREDIT, cardX + pad, y, innerW, "center")
 
     love.graphics.setColor(1, 1, 1, 1)

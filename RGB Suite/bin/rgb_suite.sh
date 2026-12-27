@@ -8,9 +8,14 @@
 #   - blanks the sticks on idle/dim/suspend and restores them on wake,
 #   - applies the low-battery policy (none / dim to 50% / off / breathe red).
 #
-# The LOVE UI writes settings.cfg then signals us (SIGUSR1, via `rgbctl.sh
-# apply`) to re-read and re-render. We are the only writer to the serial port,
-# so there are no races.
+# The LOVE UI writes settings.cfg then pokes us (a line in the wake pipe, via
+# `rgbctl.sh apply`) to re-read and re-render. We are the only writer to the
+# serial port, so there are no races.
+#
+# NO TRAPPED SIGNALS in normal running. BusyBox 1.38 ash (MustardOS 2612 builds from
+# December 2026) never clears its "got a signal" flag in a script, so after ONE trapped
+# signal every `read` builtin spins forever - and this daemon reads on every pass. The
+# first apply used to freeze it at 100% CPU. See WAKE below.
 #
 # Launched once at boot (via /run/muos/storage/init) and left running.
 # Two LED backends, auto-detected: the H700 serial protocol (/dev/ttyS5) and the
@@ -94,8 +99,7 @@ SAMPLE_INTERVAL_MS=333
 REACT_SMOOTH=300
 FRAME_INTERVAL_MS=33
 
-# how often the idle/battery watch wakes when NOT reacting (fast enough that a
-# SIGUSR1 that misses the sleep window is still picked up promptly)
+# how often the idle/battery watch wakes when NOT reacting (an apply ends the nap early)
 POLL_SLEEP="0.3"
 
 # Idle/battery change slowly, so re-poll them at most this often even while
@@ -271,8 +275,32 @@ REPLAY_AT() { # $1 = brightness
 	esac
 }
 
+# ---------------------------------------------------------------- wake pipe
+# How rgbctl.sh reaches us: one line per request in a named pipe we hold open on fd 8
+# ("a" = apply: re-read the config, "q" = quit). It replaces SIGUSR1/SIGTERM, which
+# BusyBox 1.38 ash cannot survive (see the header). The loop's pauses wait ON the pipe,
+# so a request still ends the pause at once, as the signal did. rgbctl writes each line
+# with a single write, so a line is never seen half-arrived.
+WAKE="$MUOS_RUN_DIR/rgb_suite.wake"
+
+WAKE_LINE() { # act on one request line
+	case "$1" in q*) exit 0 ;; esac
+	NEED_RENDER=1
+}
+
+# Pause for $1 seconds (fractions allowed), or until a request arrives.
+NAP() {
+	nap_l=""
+	if read -r -t "$1" nap_l <&8; then WAKE_LINE "$nap_l"; fi
+}
+
+# Take every request already waiting, without pausing. `read -t 0` only peeks.
+WAKE_POLL() {
+	while read -r -t 0 <&8 && read -r nap_l <&8; do WAKE_LINE "$nap_l"; done
+}
+
 # Ramp the sticks from what they show now down to black, over $1 ms scaled by how far
-# faded in they are. Blocking, so at most $1 ms; a signal that lands meanwhile is handled
+# faded in they are. Blocking, so at most $1 ms; a request that lands meanwhile is handled
 # right after. Leaves FADE_T at 0, ready for the next fade-in.
 FADE_OUT() { # $1 = ms for a full fade
 	if [ "$FADE_T" -gt 0 ] && [ -n "$LAST_OUT" ] && [ "$LAST_BRI" -gt 0 ]; then
@@ -644,7 +672,7 @@ REACT_FRAME() { # $1 = effective brightness
 	[ "$SLEEP_MS" -lt 10 ] && SLEEP_MS=10
 	# SLEEP_MS is 10..999 here, so pad the fraction by hand - the printf
 	# this replaces was a fork, 30 times a second, the whole time React was running.
-	if [ "$SLEEP_MS" -lt 100 ]; then sleep "0.0$SLEEP_MS"; else sleep "0.$SLEEP_MS"; fi
+	if [ "$SLEEP_MS" -lt 100 ]; then NAP "0.0$SLEEP_MS"; else NAP "0.$SLEEP_MS"; fi
 }
 
 # ---------------------------------------------------------------- state inputs
@@ -1225,9 +1253,9 @@ LED_FRAME_PACE() {
 	NOW_MS
 	lf_ms=$(( SR_FRAME_MS - (NOW - $1) ))
 	[ "$lf_ms" -lt 5 ] && lf_ms=5
-	if [ "$lf_ms" -lt 10 ]; then sleep "0.00$lf_ms"
-	elif [ "$lf_ms" -lt 100 ]; then sleep "0.0$lf_ms"
-	else sleep "0.$lf_ms"; fi
+	if [ "$lf_ms" -lt 10 ]; then NAP "0.00$lf_ms"
+	elif [ "$lf_ms" -lt 100 ]; then NAP "0.0$lf_ms"
+	else NAP "0.$lf_ms"; fi
 }
 
 SR_FRAME() { # $1 = effective brightness
@@ -1256,8 +1284,8 @@ SR_FRAME() { # $1 = effective brightness
 		# Settled: sleep until the reader reports a change (or SR_IDLE_WAIT passes, so
 		# the loop still polls idle, battery and screen state). Drain first, then look
 		# at the axes once more: a change that landed before the drain would otherwise
-		# have its wake line eaten and wait out the whole timeout. A signal (an apply
-		# from the app) breaks the wait at once (device-checked).
+		# have its wake line eaten and wait out the whole timeout. An apply from the
+		# app breaks the wait at once: rgbctl.sh writes a line to this pipe as well.
 		if [ "$SR_WAKE_OK" = 1 ]; then
 			SR_DRAIN
 			sr_now=""
@@ -1506,21 +1534,29 @@ PID_FILE="$MUOS_RUN_DIR/rgb_suite.pid"
 # unconditionally, so it could delete the pidfile of the daemon that had just replaced
 # it - which then ran untracked, and the next apply would start a second one beside it.
 RELEASE_PID() {
-	rp=""; read -r rp 2>/dev/null <"$PID_FILE"
+	# cat, not the read builtin: this also runs after a SIGTERM (shutdown, a forced
+	# stop), and on BusyBox 1.38 a read after a trapped signal never returns.
+	rp=$(cat "$PID_FILE" 2>/dev/null)
 	[ "$rp" = "$$" ] && rm -f "$PID_FILE"
 }
 # Clean up on exit. INT/TERM must EXIT explicitly: a trapped signal does NOT terminate a
 # POSIX shell on its own, so without this `kill` would only run the handler and the
 # daemon would keep looping (spawning a 2nd instance on the next start). exit here fires
-# the EXIT trap.
+# the EXIT trap. These two are the fallback only (system shutdown, a forced stop):
+# rgbctl.sh stops us through the wake pipe, and nothing on the way out may use `read`.
 trap 'SR_STOP; FB_STOP; RELEASE_PID' EXIT
 trap 'exit 0' INT TERM
 
-# The UI pokes us to re-read the config and re-render on the next tick. Trapped BEFORE
-# we claim the pidfile: once our pid is in it an apply may signal us, and an untrapped
-# USR1 kills a shell outright.
+# USR1 is IGNORED, not trapped: an rgbctl.sh from before the wake pipe signals an apply
+# with it, an untrapped USR1 kills a shell outright, and a trapped one breaks `read` on
+# BusyBox 1.38. An ignored signal does neither. Set BEFORE we claim the pidfile.
 NEED_RENDER=1
-trap 'NEED_RENDER=1' USR1
+trap '' USR1
+
+# The wake pipe exists before our pid is published, so an apply that finds us can
+# always reach us. Reused if already there and never removed: a daemon on its way out
+# must not delete the pipe its replacement is listening on.
+[ -p "$WAKE" ] || { rm -f "$WAKE"; mkfifo "$WAKE" 2>/dev/null; }
 
 # Single instance. The claim is atomic - noclobber only creates the file if it does not
 # exist yet - so two daemons started at the same moment (two quick presses while none
@@ -1557,6 +1593,11 @@ OFF_EXIT() {
 	CLAIM_PID || exit 0
 	NEED_RENDER=1
 }
+
+# Open read-write: that never blocks and never reports end-of-file. Requests left over
+# from an earlier daemon are dropped - the first pass loads the config anyway.
+exec 8<>"$WAKE"
+while read -r -t 0 <&8 && read -r nap_l <&8; do :; done
 
 DETECT_SCREEN_BRIGHT
 LOAD_CONFIG
@@ -1613,6 +1654,7 @@ RW_SEEN=0; [ -e "$RECENT_WAKE" ] && RW_SEEN=1
 
 # ---------------------------------------------------------------- lifecycle loop
 while :; do
+	WAKE_POLL
 	if [ "$NEED_RENDER" = 1 ]; then
 		NEED_RENDER=0
 		LOAD_CONFIG
@@ -1710,7 +1752,7 @@ while :; do
 		[ "$SCREEN_OFF" = 1 ] && WARM_UP=1   # a sleep may cut the MCU's power
 		# Through a sleep, poll at the normal pace so the sticks relight with the screen
 		# rather than up to a second after it.
-		if [ "$SCREEN_OFF" = 1 ]; then sleep "$POLL_SLEEP"; else sleep 1; fi
+		if [ "$SCREEN_OFF" = 1 ]; then NAP "$POLL_SLEEP"; else NAP 1; fi
 		continue
 	fi
 
@@ -1798,6 +1840,6 @@ while :; do
 			esac
 			LAST_SIG=$oneshot_sig
 		fi
-		if [ "$FADE_T" -lt "$FADE_MAX" ]; then sleep 0.033; else sleep "$POLL_SLEEP"; fi
+		if [ "$FADE_T" -lt "$FADE_MAX" ]; then NAP 0.033; else NAP "$POLL_SLEEP"; fi
 	fi
 done
